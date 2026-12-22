@@ -12,9 +12,9 @@
     <ApplicationIcon>Switcher.ico</ApplicationIcon>
     <ApplicationManifest>Properties\app.manifest</ApplicationManifest>
 
-    <Version>2.0.0</Version>
-    <AssemblyVersion>2.0.0.0</AssemblyVersion>
-    <FileVersion>2.0.0.0</FileVersion>
+    <Version>2.1.0</Version>
+    <AssemblyVersion>2.1.0.0</AssemblyVersion>
+    <FileVersion>2.1.0.0</FileVersion>
     <Product>Platform Switcher GTA V</Product>
     <Description>Platform switcher for GTA V (GTA 5, Grand Theft Auto V) including Enhanced Edition: switch between Rockstar Games Launcher, Steam, and Epic Games using one game folder, no duplicate install. Original author TechnoStone, maintained by boncabee. MIT license.</Description>
     <Authors>boncabee; TechnoStone</Authors>

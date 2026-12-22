@@ -6,7 +6,7 @@ Switch **Grand Theft Auto V** (Legacy and Enhanced) between **Rockstar Games Lau
 
 ## Features
 
-- Auto-detects Rockstar, Steam, and Epic installs (registry, Steam manifests, Epic manifests).
+- Auto-detects Rockstar, Steam, and Epic installs (registry, Steam manifests, Epic manifests including **Epic Games Launcher v2 / EGL v2**).
 - Separate profiles for GTA V Legacy and GTA V Enhanced Edition.
 - Safe switching with lock and write checks, plus automatic rollback on failure.
 - Doctor diagnostics with one-click fixes and a copyable report.
@@ -15,7 +15,7 @@ Switch **Grand Theft Auto V** (Legacy and Enhanced) between **Rockstar Games Lau
 
 ## Download
 
-Get the latest build from [Releases](https://github.com/boncabee/PlatformSwitcherGTAV/releases/latest).
+Get the latest build (`v2.1.0`) from [Releases](https://github.com/boncabee/PlatformSwitcherGTAV/releases/latest) (`Platform-Switcher-GTA-V-v2.1.0-win-x64.zip`).
 Requires Windows and the [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0).
 
 ## Usage
