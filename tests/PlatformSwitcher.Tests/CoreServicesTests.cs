@@ -971,6 +971,275 @@ public sealed class CoreServicesTests : IDisposable
         Assert.Equal(EpicManifestState.Aligned, epicSvc.Inspect(EditionSpec.Legacy, gameDir).State);
     }
 
+    [Fact]
+    public void EditionDetector_EpicV2InstallationsJsonl_ReplaysTxLog_HandlesTombstones_AndFallsBackToV1()
+    {
+        var oldEnhancedDir = Path.Combine(_tempRoot, "OldEnhanced");
+        var newEnhancedDir = CreateMockGameDir(EditionSpec.Enhanced);
+        var legacyDir = CreateMockGameDir(EditionSpec.Legacy);
+        var removedDir = Path.Combine(_tempRoot, "RemovedLegacy");
+        Directory.CreateDirectory(oldEnhancedDir);
+        Directory.CreateDirectory(removedDir);
+
+        var v2Path = Path.Combine(_tempRoot, "eglv2_detect", "installations.jsonl");
+        Directory.CreateDirectory(Path.GetDirectoryName(v2Path)!);
+        var jsonl = string.Join("\n",
+            """{"version":1,"writtenAt":"2026-12-22T05:44:23Z","entries":3}""",
+            $$"""{"installationId":"ENH001","complete":false,"dir":"{{oldEnhancedDir.Replace("\\", "\\\\")}}","platform":"Windows","namespace":"b0cd075465c44f87be3b505ac04a2e46","itemId":"122e5e90b7b8424d930be8bc1a7e05fb","artifactId":"8769e24080ea413b8ebca3f1b8c50951","writtenAt":"2026-12-22T05:40:00Z"}""",
+            $$"""{"installationId":"ENH001","complete":true,"dir":"{{newEnhancedDir.Replace("\\", "\\\\")}}","platform":"Windows","namespace":"b0cd075465c44f87be3b505ac04a2e46","itemId":"122e5e90b7b8424d930be8bc1a7e05fb","artifactId":"8769e24080ea413b8ebca3f1b8c50951","writtenAt":"2026-12-22T05:43:59Z"}""",
+            $$"""{"installationId":"LEG_REMOVED","complete":true,"dir":"{{removedDir.Replace("\\", "\\\\")}}","platform":"Windows","namespace":"0584d2013f0149a791e7b9bad0eec102","itemId":"6e563a2c0f5f46e3b4e88b5f4ed50cca","artifactId":"9d2d0eb64d5c44529cece33fe2a46482","writtenAt":"2026-12-22T05:41:00Z"}""",
+            """{"installationId":"LEG_REMOVED","removed":true}""",
+            $$"""{"installationId":"LEG001","complete":false,"dir":"{{legacyDir.Replace("\\", "\\\\")}}","platform":"Windows","namespace":"0584d2013f0149a791e7b9bad0eec102","itemId":"6e563a2c0f5f46e3b4e88b5f4ed50cca","artifactId":"9d2d0eb64d5c44529cece33fe2a46482","pendingVersion":"1.0.3889.0_v1","writtenAt":"2026-12-22T05:43:59Z"}""",
+            """{"installationId":"OTHER999","complete":true,"dir":"C:\\Games\\OtherGame","platform":"Windows","namespace":"nsother","itemId":"itemother","artifactId":"artother","writtenAt":"2026-12-22T05:43:59Z"}""") + "\n";
+        File.WriteAllText(v2Path, jsonl);
+
+        var missingV1Dir = Path.Combine(_tempRoot, "no_v1_manifests");
+        var detector = new EditionDetector(
+            _logger,
+            appBaseDirectory: _tempRoot,
+            epicManifestsDirectory: missingV1Dir,
+            disableSystemAutoDetect: true,
+            epicV2InstallationsPath: v2Path);
+
+        var enhInfo = detector.TryFindEpicManifest(EditionSpec.Enhanced, null);
+        Assert.NotNull(enhInfo);
+        Assert.Equal("8769e24080ea413b8ebca3f1b8c50951", enhInfo!.AppName);
+        Assert.Equal(newEnhancedDir, enhInfo.InstallLocation);
+
+        var legInfo = detector.TryFindEpicManifest(EditionSpec.Legacy, null);
+        Assert.NotNull(legInfo);
+        Assert.Equal("9d2d0eb64d5c44529cece33fe2a46482", legInfo!.AppName);
+        Assert.Equal(legacyDir, legInfo.InstallLocation);
+
+        // Falls back to v1 .item when installations.jsonl does not exist
+        var v1Dir = Path.Combine(_tempRoot, "v1_fallback_manifests");
+        Directory.CreateDirectory(v1Dir);
+        File.WriteAllText(Path.Combine(v1Dir, "legacy.item"), $$"""
+            {
+              "AppName": "9d2d0eb64d5c44529cece33fe2a46482",
+              "DisplayName": "Grand Theft Auto V",
+              "InstallLocation": "{{legacyDir.Replace("\\", "\\\\")}}"
+            }
+            """);
+        var v1Detector = new EditionDetector(
+            _logger,
+            appBaseDirectory: _tempRoot,
+            epicManifestsDirectory: v1Dir,
+            disableSystemAutoDetect: true);
+        var fallbackInfo = v1Detector.TryFindEpicManifest(EditionSpec.Legacy, null);
+        Assert.NotNull(fallbackInfo);
+        Assert.Equal(legacyDir, fallbackInfo!.InstallLocation);
+    }
+
+    [Fact]
+    public void GameLauncherService_EnhancedEpic_BuildsLaunchPlanWithoutManualOverride()
+    {
+        var gameDir = CreateMockGameDir(EditionSpec.Enhanced);
+        var detector = new EditionDetector(
+            _logger,
+            appBaseDirectory: _tempRoot,
+            epicManifestsDirectory: Path.Combine(_tempRoot, "empty_v1"),
+            disableSystemAutoDetect: true);
+        var launcher = new GameLauncherService(detector, _logger);
+
+        var plan = launcher.BuildLaunchPlan(
+            EditionSpec.Enhanced,
+            gameDir,
+            GamePlatform.EGL,
+            disableBattlEye: false,
+            epicAppIdOverride: string.Empty);
+
+        Assert.True(plan.IsValid, plan.Error);
+        Assert.Equal(
+            "com.epicgames.launcher://apps/8769e24080ea413b8ebca3f1b8c50951?action=launch&silent=true",
+            plan.FileName);
+    }
+
+    [Fact]
+    public async Task EpicManifestService_V2_RelocateAndAdoptAsync_UpdatesJsonl_PreservesOtherGames_BlocksWhenRunning_AndRollsBack()
+    {
+        var gameDir = CreateMockGameDir(EditionSpec.Enhanced);
+        File.WriteAllText(Path.Combine(gameDir, "steam_api64.dll"), "STEAM_API");
+
+        var epicTempDir = Path.Combine(_tempRoot, "EpicV2TempEnhanced");
+        Directory.CreateDirectory(Path.Combine(epicTempDir, ".egstore"));
+        File.WriteAllText(Path.Combine(epicTempDir, ".egstore", "ENH_PRIMARY.manifest"), "ENH_MANIFEST");
+        Directory.CreateDirectory(Path.Combine(epicTempDir, ".egstore", "bps"));
+        File.WriteAllText(Path.Combine(epicTempDir, ".egstore", "bps", "resume.dat"), "STALE_BPS");
+
+        var orphanDir = Path.Combine(_tempRoot, "EpicV2OrphanEnhanced");
+        Directory.CreateDirectory(orphanDir);
+
+        var v2Path = Path.Combine(_tempRoot, "eglv2_adopt", "installations.jsonl");
+        Directory.CreateDirectory(Path.GetDirectoryName(v2Path)!);
+        var originalJsonl = string.Join("\n",
+            """{"version":1,"writtenAt":"2026-12-22T05:44:23Z","entries":3}""",
+            """{"installationId":"OTHER_GAME","complete":true,"dir":"D:\\Games\\AlanWake2","platform":"Windows","namespace":"otherns","itemId":"otheritem","artifactId":"otherart","sidecar":{"revision":7},"customField":"keep-me","writtenAt":"2026-12-22T05:00:00Z"}""",
+            $$"""{"installationId":"ENH_PRIMARY","complete":true,"dir":"{{epicTempDir.Replace("\\", "\\\\")}}","platform":"Windows","namespace":"b0cd075465c44f87be3b505ac04a2e46","itemId":"122e5e90b7b8424d930be8bc1a7e05fb","artifactId":"8769e24080ea413b8ebca3f1b8c50951","sidecar":{"revision":2},"customEnhanced":"preserve-me","writtenAt":"2026-12-22T05:43:59Z"}""",
+            $$"""{"installationId":"ENH_ORPHAN","complete":false,"dir":"{{orphanDir.Replace("\\", "\\\\")}}","platform":"Windows","namespace":"b0cd075465c44f87be3b505ac04a2e46","itemId":"122e5e90b7b8424d930be8bc1a7e05fb","artifactId":"8769e24080ea413b8ebca3f1b8c50951","pendingVersion":"1.0","writtenAt":"2026-12-22T05:44:00Z"}""") + "\n";
+        File.WriteAllText(v2Path, originalJsonl);
+        var originalBytes = File.ReadAllBytes(v2Path);
+
+        var missingV1Dir = Path.Combine(_tempRoot, "missing_v1_adopt");
+        var migrateGuard = new ProcessGuard(name => name.Equals("EpicGamesLauncherMigrate", StringComparison.OrdinalIgnoreCase));
+        var detector = new EditionDetector(_logger, appBaseDirectory: _tempRoot, epicManifestsDirectory: missingV1Dir, epicV2InstallationsPath: v2Path);
+        var migrateSwitcher = new PlatformSwitchService(detector, migrateGuard, _logger);
+        var migrateSvc = new EpicManifestService(migrateGuard, _logger, missingV1Dir, epicV2InstallationsPath: v2Path);
+
+        var blocked = await migrateSvc.RelocateAndAdoptAsync(EditionSpec.Enhanced, gameDir, migrateSwitcher);
+        Assert.False(blocked.Success);
+        Assert.Contains("running", blocked.Message, StringComparison.OrdinalIgnoreCase);
+
+        // Mid-operation failure rolls back installations.jsonl byte-for-byte, steam_api64.dll, and .egstore
+        var idleGuard = new ProcessGuard(_ => false);
+        var switcher = new PlatformSwitchService(detector, idleGuard, _logger);
+        var epicSvc = new EpicManifestService(idleGuard, _logger, missingV1Dir, epicV2InstallationsPath: v2Path);
+
+        var failed = await epicSvc.RelocateAndAdoptAsync(
+            EditionSpec.Enhanced,
+            gameDir,
+            switcher,
+            testFailBeforeLauncherInstalledWrite: () => throw new IOException("Simulated v2 write failure"));
+        Assert.False(failed.Success);
+        Assert.Equal(originalBytes, File.ReadAllBytes(v2Path));
+        Assert.True(File.Exists(Path.Combine(gameDir, "steam_api64.dll")));
+        Assert.False(Directory.Exists(Path.Combine(gameDir, ".egstore")));
+
+        // Successful adopt
+        var ok = await epicSvc.RelocateAndAdoptAsync(EditionSpec.Enhanced, gameDir, switcher);
+        Assert.True(ok.Success, ok.Message);
+
+        Assert.True(File.Exists(Path.Combine(gameDir, ".egstore", "ENH_PRIMARY.manifest")));
+        Assert.False(Directory.Exists(Path.Combine(gameDir, ".egstore", "bps")));
+        Assert.False(File.Exists(Path.Combine(gameDir, "steam_api64.dll")));
+        Assert.True(File.Exists(Path.Combine(gameDir, "steam_api64.dll.steam")));
+
+        var inspectAfter = epicSvc.Inspect(EditionSpec.Enhanced, gameDir);
+        Assert.Equal(EpicManifestState.Aligned, inspectAfter.State);
+        Assert.False(inspectAfter.HasOrphanDuplicates);
+
+        var lines = File.ReadAllLines(v2Path);
+        Assert.Equal(3, lines.Length); // header + OTHER_GAME + ENH_PRIMARY (orphan removed)
+        Assert.Contains("\"entries\":2", lines[0]);
+        Assert.Contains("\"customField\":\"keep-me\"", lines[1]);
+        Assert.Contains("\"customEnhanced\":\"preserve-me\"", lines[2]);
+        Assert.DoesNotContain("ENH_ORPHAN", File.ReadAllText(v2Path));
+    }
+
+    [Fact]
+    public async Task EpicManifestService_V2_RelocateAndAdoptFromFolderAsync_BootstrapsEntryWhenMissing()
+    {
+        var gameDir = CreateMockGameDir(EditionSpec.Enhanced);
+        File.WriteAllText(Path.Combine(gameDir, "PlayGTAV.exe"), "RGL_PLAY");
+
+        var freshTemp = Path.Combine(_tempRoot, "FreshV2TempEnhanced");
+        Directory.CreateDirectory(Path.Combine(freshTemp, ".egstore"));
+        File.WriteAllText(Path.Combine(freshTemp, ".egstore", "BOOT9999.manifest"), "BOOT_MANIFEST");
+        File.WriteAllText(Path.Combine(freshTemp, ".egstore", "BOOT9999.mancpn"), """
+            {
+              "AppName": "8769e24080ea413b8ebca3f1b8c50951",
+              "CatalogNamespace": "b0cd075465c44f87be3b505ac04a2e46",
+              "CatalogItemId": "122e5e90b7b8424d930be8bc1a7e05fb"
+            }
+            """);
+
+        var missingV1Dir = Path.Combine(_tempRoot, "missing_v1_bootstrap");
+        var v2Path = Path.Combine(_tempRoot, "eglv2_bootstrap", "installations.jsonl");
+        var guard = new ProcessGuard(_ => false);
+        var detector = new EditionDetector(_logger, appBaseDirectory: _tempRoot, epicManifestsDirectory: missingV1Dir, epicV2InstallationsPath: v2Path);
+        var switcher = new PlatformSwitchService(detector, guard, _logger);
+        var epicSvc = new EpicManifestService(guard, _logger, missingV1Dir, epicV2InstallationsPath: v2Path);
+
+        Assert.Equal(EpicManifestState.NotFound, epicSvc.Inspect(EditionSpec.Enhanced, gameDir).State);
+
+        var res = await epicSvc.RelocateAndAdoptFromFolderAsync(EditionSpec.Enhanced, gameDir, freshTemp, switcher);
+        Assert.True(res.Success, res.Message);
+        Assert.True(File.Exists(v2Path));
+        Assert.True(File.Exists(Path.Combine(gameDir, ".egstore", "BOOT9999.manifest")));
+        Assert.Equal(EpicManifestState.Aligned, epicSvc.Inspect(EditionSpec.Enhanced, gameDir).State);
+    }
+
+    [Fact]
+    public void EpicManifestService_V2_SyncManifestPath_RestoresCompleteTrue_WhenActiveEpicSdkAndManifestExist()
+    {
+        var gameDir = CreateMockGameDir(EditionSpec.Legacy);
+        File.WriteAllText(Path.Combine(gameDir, "EOSSDK-Win64-Shipping-1.17.1.3.dll"), "EOS_SDK");
+        Directory.CreateDirectory(Path.Combine(gameDir, ".egstore"));
+        File.WriteAllText(Path.Combine(gameDir, ".egstore", "C22863E7019B958C11A108E1211873E8.manifest"), "MANIFEST");
+
+        var v2Path = Path.Combine(_tempRoot, "eglv2_sync_complete", "installations.jsonl");
+        Directory.CreateDirectory(Path.GetDirectoryName(v2Path)!);
+        var jsonl = string.Join("\n",
+            """{"version":1,"writtenAt":"2026-12-22T05:44:23Z","entries":1}""",
+            $$"""{"installationId":"C22863E7019B958C11A108E1211873E8","complete":false,"dir":"{{gameDir.Replace("\\", "\\\\")}}","platform":"Windows","namespace":"0584d2013f0149a791e7b9bad0eec102","itemId":"6e563a2c0f5f46e3b4e88b5f4ed50cca","artifactId":"9d2d0eb64d5c44529cece33fe2a46482","version":"1.0.3889.0_v1","pendingVersion":"1.0.3889.0_v1","pendingTags":[""],"writtenAt":"2026-12-22T05:43:59Z"}""") + "\n";
+        File.WriteAllText(v2Path, jsonl);
+
+        var guard = new ProcessGuard(_ => false);
+        var epicSvc = new EpicManifestService(guard, _logger, Path.Combine(_tempRoot, "missing_v1_sync"), epicV2InstallationsPath: v2Path);
+
+        var before = epicSvc.Inspect(EditionSpec.Legacy, gameDir);
+        Assert.Equal(EpicManifestState.Aligned, before.State);
+        Assert.True(before.IsIncompleteInstall);
+
+        var syncRes = epicSvc.SyncManifestPath(EditionSpec.Legacy, gameDir);
+        Assert.True(syncRes.Success, syncRes.Message);
+
+        var after = epicSvc.Inspect(EditionSpec.Legacy, gameDir);
+        Assert.Equal(EpicManifestState.Aligned, after.State);
+        Assert.False(after.IsIncompleteInstall);
+
+        var updatedText = File.ReadAllText(v2Path);
+        Assert.Contains("\"complete\":true", updatedText);
+        Assert.DoesNotContain("pendingVersion", updatedText);
+        Assert.DoesNotContain("pendingTags", updatedText);
+    }
+
+    [Fact]
+    public async Task DoctorService_V2_DetectsAndFixesPointsElsewhereFromInstallationsJsonl()
+    {
+        var gameDir = CreateMockGameDir(EditionSpec.Enhanced);
+        File.WriteAllText(Path.Combine(gameDir, "steam_api64.dll"), "STEAM_API");
+
+        var epicTempDir = Path.Combine(_tempRoot, "DoctorV2Temp");
+        Directory.CreateDirectory(Path.Combine(epicTempDir, ".egstore"));
+        File.WriteAllText(Path.Combine(epicTempDir, ".egstore", "DOCV2.manifest"), "DOC_MANIFEST");
+
+        var v2Path = Path.Combine(_tempRoot, "eglv2_doctor", "installations.jsonl");
+        Directory.CreateDirectory(Path.GetDirectoryName(v2Path)!);
+        var jsonl = string.Join("\n",
+            """{"version":1,"writtenAt":"2026-12-22T05:44:23Z","entries":1}""",
+            $$"""{"installationId":"DOCV2","complete":true,"dir":"{{epicTempDir.Replace("\\", "\\\\")}}","platform":"Windows","namespace":"b0cd075465c44f87be3b505ac04a2e46","itemId":"122e5e90b7b8424d930be8bc1a7e05fb","artifactId":"8769e24080ea413b8ebca3f1b8c50951","writtenAt":"2026-12-22T05:43:59Z"}""") + "\n";
+        File.WriteAllText(v2Path, jsonl);
+
+        var guard = new ProcessGuard(_ => false);
+        var detector = new EditionDetector(
+            _logger,
+            appBaseDirectory: _tempRoot,
+            epicManifestsDirectory: Path.Combine(_tempRoot, "missing_v1_doctor"),
+            disableSystemAutoDetect: true,
+            epicV2InstallationsPath: v2Path);
+        var switcher = new PlatformSwitchService(detector, guard, _logger);
+        var doctor = new DoctorService(detector, switcher, new BattlEyeService(_logger), new RegistryService(_logger), guard);
+
+        var edSettings = new EditionSettings
+        {
+            GameDirectory = gameDir,
+            CurrentPlatform = GamePlatform.Steam
+        };
+
+        var reportBefore = doctor.Diagnose(EditionSpec.Enhanced, edSettings);
+        var epicCheck = Assert.Single(reportBefore.Checks, c => c.Id == "epic-manifest-sync");
+        Assert.Equal(DoctorSeverity.Warning, epicCheck.Severity);
+        Assert.Equal(DoctorFixType.AdoptEpicInstallation, epicCheck.FixType);
+
+        var fixRes = await doctor.ApplyFixAsync(epicCheck, EditionSpec.Enhanced, edSettings);
+        Assert.True(fixRes.Success, fixRes.Message);
+
+        var reportAfter = doctor.Diagnose(EditionSpec.Enhanced, edSettings);
+        var epicCheckAfter = Assert.Single(reportAfter.Checks, c => c.Id == "epic-manifest-sync");
+        Assert.Equal(DoctorSeverity.Ok, epicCheckAfter.Severity);
+    }
+
     private string CreateMockGameDir(EditionSpec edition)
     {
         var dir = Path.Combine(_tempRoot, $"Game_{edition.ProfileFolderName}_{Guid.NewGuid():N}");

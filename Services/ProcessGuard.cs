@@ -62,5 +62,7 @@ public sealed class ProcessGuard
 
     public bool IsEpicGamesLauncherRunning() =>
         IsProcessRunning("EpicGamesLauncher") ||
+        IsProcessRunning("EpicGamesLauncherMigrate") ||
+        IsProcessRunning("EpicGamesLauncherUpdate") ||
         IsProcessRunning("EpicOnlineServicesInstallHelper");
 }

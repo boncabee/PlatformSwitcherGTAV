@@ -26,7 +26,11 @@ public sealed class DoctorService
         _battlEyeService = battlEyeService;
         _registryService = registryService;
         _processGuard = processGuard;
-        _epicManifestService = epicManifestService ?? new EpicManifestService(processGuard, new AppLogger(), detector.EpicManifestsDirectory);
+        _epicManifestService = epicManifestService ?? new EpicManifestService(
+            processGuard,
+            new AppLogger(),
+            detector.EpicManifestsDirectory,
+            epicV2InstallationsPath: detector.EpicV2InstallationsPath);
     }
 
     public DoctorReport Diagnose(EditionSpec edition, EditionSettings editionSettings)

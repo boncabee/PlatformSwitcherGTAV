@@ -87,7 +87,11 @@ public sealed class MainWindow : Form
         _launcherService = launcherService;
         _doctorService = doctorService;
         _updateService = updateService;
-        _epicManifestService = epicManifestService ?? new EpicManifestService(processGuard, logger, detector.EpicManifestsDirectory);
+        _epicManifestService = epicManifestService ?? new EpicManifestService(
+            processGuard,
+            logger,
+            detector.EpicManifestsDirectory,
+            epicV2InstallationsPath: detector.EpicV2InstallationsPath);
 
         _settings = _settingsService.Load();
         _palette = ThemeManager.GetPalette(_settings.UseDarkTheme);

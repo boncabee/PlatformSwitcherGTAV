@@ -23,6 +23,8 @@ public sealed class EditionSpec
     public required string BattlEyeExecutable { get; init; }
     public required string SteamAppId { get; init; }
     public required string DefaultEpicAppId { get; init; }
+    public required string DefaultEpicNamespace { get; init; }
+    public required string DefaultEpicItemId { get; init; }
     public required string SteamRegistrySubKey { get; init; }
     public required string EpicAndRglRegistrySubKey { get; init; }
     public required string[] TrackedPlatformFiles { get; init; }
@@ -37,6 +39,8 @@ public sealed class EditionSpec
         BattlEyeExecutable = "GTA5_BE.exe",
         SteamAppId = "271590",
         DefaultEpicAppId = "9d2d0eb64d5c44529cece33fe2a46482",
+        DefaultEpicNamespace = "0584d2013f0149a791e7b9bad0eec102",
+        DefaultEpicItemId = "6e563a2c0f5f46e3b4e88b5f4ed50cca",
         SteamRegistrySubKey = @"SOFTWARE\Rockstar Games\GTAV",
         EpicAndRglRegistrySubKey = @"SOFTWARE\Rockstar Games\Grand Theft Auto V",
         TrackedPlatformFiles =
@@ -66,7 +70,9 @@ public sealed class EditionSpec
         MainExecutable = "GTA5_Enhanced.exe",
         BattlEyeExecutable = "GTA5_Enhanced_BE.exe",
         SteamAppId = "3240220",
-        DefaultEpicAppId = string.Empty,
+        DefaultEpicAppId = "8769e24080ea413b8ebca3f1b8c50951",
+        DefaultEpicNamespace = "b0cd075465c44f87be3b505ac04a2e46",
+        DefaultEpicItemId = "122e5e90b7b8424d930be8bc1a7e05fb",
         SteamRegistrySubKey = @"SOFTWARE\Rockstar Games\GTA V Enhanced",
         EpicAndRglRegistrySubKey = @"SOFTWARE\Rockstar Games\GTA V Enhanced",
         TrackedPlatformFiles =

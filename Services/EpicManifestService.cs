@@ -35,13 +35,16 @@ public sealed class EpicManifestService
     private readonly string _epicManifestsDirectory;
     private readonly string _launcherInstalledFilePath;
     private readonly string _eoshInstalledItemsDirectory;
+    private readonly string _epicV2InstallationsPath;
+    private readonly bool _hasExplicitV2Path;
 
     public EpicManifestService(
         ProcessGuard processGuard,
         AppLogger logger,
         string? epicManifestsDirectory = null,
         string? launcherInstalledFilePath = null,
-        string? eoshInstalledItemsDirectory = null)
+        string? eoshInstalledItemsDirectory = null,
+        string? epicV2InstallationsPath = null)
     {
         _processGuard = processGuard;
         _logger = logger;
@@ -64,6 +67,31 @@ public sealed class EpicManifestService
         _eoshInstalledItemsDirectory = !string.IsNullOrWhiteSpace(eoshInstalledItemsDirectory)
             ? eoshInstalledItemsDirectory
             : Path.Combine(sandboxRoot, "EpicOnlineServicesShared", "InstallHelper", "InstalledItems");
+
+        _hasExplicitV2Path = !string.IsNullOrWhiteSpace(epicV2InstallationsPath);
+        _epicV2InstallationsPath = _hasExplicitV2Path
+            ? epicV2InstallationsPath!
+            : hasCustomManifestDir
+                ? Path.Combine(sandboxRoot, "eglv2", "installations.jsonl")
+                : EditionDetector.GetDefaultEpicV2InstallationsPath();
+    }
+
+    private bool UseV2Backend()
+    {
+        if (File.Exists(_epicV2InstallationsPath))
+        {
+            return true;
+        }
+
+        if (_hasExplicitV2Path && !Directory.Exists(_epicManifestsDirectory))
+        {
+            return true;
+        }
+
+        var v2Dir = Path.GetDirectoryName(_epicV2InstallationsPath);
+        return !string.IsNullOrWhiteSpace(v2Dir) &&
+               Directory.Exists(v2Dir) &&
+               !Directory.Exists(_epicManifestsDirectory);
     }
 
     public static bool HasEgstoreDirectory(string? directory)
@@ -88,6 +116,11 @@ public sealed class EpicManifestService
         string? gameDirectory,
         string? epicAppIdOverride = null)
     {
+        if (UseV2Backend())
+        {
+            return InspectV2(edition, gameDirectory, epicAppIdOverride);
+        }
+
         var isEpicRunning = _processGuard.IsEpicGamesLauncherRunning();
         var hasTargetEgstore = HasEgstoreDirectory(gameDirectory);
         var allCandidates = FindCandidateItemManifests(edition, epicAppIdOverride);
@@ -280,30 +313,43 @@ public sealed class EpicManifestService
             }
         }
 
+        var useV2 = UseV2Backend();
         var manifestPath = inspection.ManifestFilePath;
         var fileSnapshots = new List<FileByteSnapshot>();
-        CaptureFileSnapshot(fileSnapshots, manifestPath);
-        CaptureFileSnapshot(fileSnapshots, _launcherInstalledFilePath);
+        if (useV2)
+        {
+            CaptureFileSnapshot(fileSnapshots, _epicV2InstallationsPath);
+        }
+        else
+        {
+            CaptureFileSnapshot(fileSnapshots, manifestPath);
+            CaptureFileSnapshot(fileSnapshots, _launcherInstalledFilePath);
+        }
         CaptureFileSnapshot(fileSnapshots, steamApiPath);
         CaptureFileSnapshot(fileSnapshots, steamApiBackupPath);
 
-        var allCandidates = FindCandidateItemManifests(edition, epicAppIdOverride);
-        var primaryCandidate = SelectPrimaryManifest(allCandidates, gameDirectory);
+        var allCandidates = useV2 ? [] : FindCandidateItemManifests(edition, epicAppIdOverride);
+        var primaryCandidate = useV2 ? null : SelectPrimaryManifest(allCandidates, gameDirectory);
         var primaryGuid = primaryCandidate?.InstallationGuid;
 
-        foreach (var candidate in allCandidates)
+        if (!useV2)
         {
-            if (!ArePathsEqual(candidate.FilePath, manifestPath) && candidate.IsPendingFolder)
+            foreach (var candidate in allCandidates)
             {
-                CaptureFileSnapshot(fileSnapshots, candidate.FilePath);
+                if (!ArePathsEqual(candidate.FilePath, manifestPath) && candidate.IsPendingFolder)
+                {
+                    CaptureFileSnapshot(fileSnapshots, candidate.FilePath);
+                }
             }
         }
 
-        var eoshEntries = FindEoshEntries(inspection.AppName, primaryGuid);
+        var eoshEntries = useV2 ? [] : FindEoshEntries(inspection.AppName, primaryGuid);
         foreach (var eosh in eoshEntries)
         {
             CaptureFileSnapshot(fileSnapshots, eosh.FilePath);
         }
+
+        var v2Candidates = useV2 ? FindV2Candidates(edition, epicAppIdOverride) : [];
 
         var targetEgstoreDir = Path.Combine(gameDirectory, ".egstore");
         var targetEgstoreExistedBefore = Directory.Exists(targetEgstoreDir);
@@ -324,7 +370,9 @@ public sealed class EpicManifestService
             cancellationToken.ThrowIfCancellationRequested();
 
             // 1. Copy .egstore metadata (excluding bps resume state) if needed
-            var effectiveSourceDir = ResolveSourceEgstoreParent(preferredSourceFolder, primaryCandidate, eoshEntries, gameDirectory);
+            var effectiveSourceDir = useV2
+                ? ResolveV2SourceEgstoreParent(preferredSourceFolder, v2Candidates, gameDirectory)
+                : ResolveSourceEgstoreParent(preferredSourceFolder, primaryCandidate, eoshEntries, gameDirectory);
             if (!string.IsNullOrWhiteSpace(effectiveSourceDir) &&
                 !ArePathsEqual(effectiveSourceDir, gameDirectory) &&
                 HasEgstoreDirectory(effectiveSourceDir))
@@ -376,25 +424,35 @@ public sealed class EpicManifestService
                 }
             }
 
-            // 3. Update .item manifest in-place using JsonNode (all 5 path fields)
-            progress?.Report("Updating Epic Games Launcher .item manifest...");
-            var itemRoot = UpdateItemManifestFile(manifestPath, gameDirectory);
+            if (useV2)
+            {
+                // 3. Update EGL v2 installations.jsonl
+                progress?.Report("Updating Epic Games Launcher v2 installations.jsonl...");
+                UpdateV2InstallationsFile(edition, gameDirectory, epicAppIdOverride);
+                testFailBeforeLauncherInstalledWrite?.Invoke();
+            }
+            else
+            {
+                // 3. Update .item manifest in-place using JsonNode (all 5 path fields)
+                progress?.Report("Updating Epic Games Launcher .item manifest...");
+                var itemRoot = UpdateItemManifestFile(manifestPath, gameDirectory);
 
-            // 4. Update EOSH InstalledItems\*.egi and clean orphaned duplicate Pending manifests
-            progress?.Report("Syncing Epic Online Services InstallHelper state...");
-            SyncEoshAndCleanOrphans(
-                inspection.AppName,
-                primaryGuid,
-                manifestPath,
-                gameDirectory,
-                allCandidates,
-                eoshEntries);
+                // 4. Update EOSH InstalledItems\*.egi and clean orphaned duplicate Pending manifests
+                progress?.Report("Syncing Epic Online Services InstallHelper state...");
+                SyncEoshAndCleanOrphans(
+                    inspection.AppName,
+                    primaryGuid,
+                    manifestPath,
+                    gameDirectory,
+                    allCandidates,
+                    eoshEntries);
 
-            testFailBeforeLauncherInstalledWrite?.Invoke();
+                testFailBeforeLauncherInstalledWrite?.Invoke();
 
-            // 5. Update LauncherInstalled.dat in-place using JsonNode
-            progress?.Report("Updating Epic Games LauncherInstalled.dat...");
-            UpdateLauncherInstalledFile(inspection.AppName, gameDirectory, itemRoot);
+                // 5. Update LauncherInstalled.dat in-place using JsonNode
+                progress?.Report("Updating Epic Games LauncherInstalled.dat...");
+                UpdateLauncherInstalledFile(inspection.AppName, gameDirectory, itemRoot);
+            }
 
             _logger.Info($"Adopted Epic Games installation for {edition.DisplayName} into '{gameDirectory}' (Manifest: '{manifestPath}').");
 
@@ -447,33 +505,50 @@ public sealed class EpicManifestService
             return new OperationResult(false, "No Epic Games Launcher manifest was found to sync.");
         }
 
-        if (inspection.State == EpicManifestState.Aligned)
+        var useV2 = UseV2Backend();
+        var needsV2CompletionRestore = useV2 &&
+                                       inspection.IsIncompleteInstall &&
+                                       PlatformSwitchService.HasActiveEpicSdk(gameDirectory);
+
+        if (inspection.State == EpicManifestState.Aligned && !needsV2CompletionRestore)
         {
             return new OperationResult(true, "Epic Games Launcher manifest is already aligned.");
         }
 
         var manifestPath = inspection.ManifestFilePath;
         var fileSnapshots = new List<FileByteSnapshot>();
-        CaptureFileSnapshot(fileSnapshots, manifestPath);
-        CaptureFileSnapshot(fileSnapshots, _launcherInstalledFilePath);
+        if (useV2)
+        {
+            CaptureFileSnapshot(fileSnapshots, _epicV2InstallationsPath);
+        }
+        else
+        {
+            CaptureFileSnapshot(fileSnapshots, manifestPath);
+            CaptureFileSnapshot(fileSnapshots, _launcherInstalledFilePath);
+        }
 
-        var allCandidates = FindCandidateItemManifests(edition, epicAppIdOverride);
-        var primaryCandidate = SelectPrimaryManifest(allCandidates, gameDirectory);
+        var allCandidates = useV2 ? [] : FindCandidateItemManifests(edition, epicAppIdOverride);
+        var primaryCandidate = useV2 ? null : SelectPrimaryManifest(allCandidates, gameDirectory);
         var primaryGuid = primaryCandidate?.InstallationGuid;
 
-        foreach (var candidate in allCandidates)
+        if (!useV2)
         {
-            if (!ArePathsEqual(candidate.FilePath, manifestPath) && candidate.IsPendingFolder)
+            foreach (var candidate in allCandidates)
             {
-                CaptureFileSnapshot(fileSnapshots, candidate.FilePath);
+                if (!ArePathsEqual(candidate.FilePath, manifestPath) && candidate.IsPendingFolder)
+                {
+                    CaptureFileSnapshot(fileSnapshots, candidate.FilePath);
+                }
             }
         }
 
-        var eoshEntries = FindEoshEntries(inspection.AppName, primaryGuid);
+        var eoshEntries = useV2 ? [] : FindEoshEntries(inspection.AppName, primaryGuid);
         foreach (var eosh in eoshEntries)
         {
             CaptureFileSnapshot(fileSnapshots, eosh.FilePath);
         }
+
+        var v2Candidates = useV2 ? FindV2Candidates(edition, epicAppIdOverride) : [];
 
         var copiedEgstoreFiles = new List<string>();
         var targetEgstoreDir = Path.Combine(gameDirectory, ".egstore");
@@ -481,7 +556,9 @@ public sealed class EpicManifestService
 
         try
         {
-            var effectiveSourceDir = ResolveSourceEgstoreParent(inspection.CurrentInstallLocation, primaryCandidate, eoshEntries, gameDirectory);
+            var effectiveSourceDir = useV2
+                ? ResolveV2SourceEgstoreParent(inspection.CurrentInstallLocation, v2Candidates, gameDirectory)
+                : ResolveSourceEgstoreParent(inspection.CurrentInstallLocation, primaryCandidate, eoshEntries, gameDirectory);
             if (!inspection.HasTargetEgstore &&
                 !string.IsNullOrWhiteSpace(effectiveSourceDir) &&
                 !ArePathsEqual(effectiveSourceDir, gameDirectory) &&
@@ -512,15 +589,22 @@ public sealed class EpicManifestService
                 }
             }
 
-            var itemRoot = UpdateItemManifestFile(manifestPath, gameDirectory);
-            SyncEoshAndCleanOrphans(
-                inspection.AppName,
-                primaryGuid,
-                manifestPath,
-                gameDirectory,
-                allCandidates,
-                eoshEntries);
-            UpdateLauncherInstalledFile(inspection.AppName, gameDirectory, itemRoot);
+            if (useV2)
+            {
+                UpdateV2InstallationsFile(edition, gameDirectory, epicAppIdOverride);
+            }
+            else
+            {
+                var itemRoot = UpdateItemManifestFile(manifestPath, gameDirectory);
+                SyncEoshAndCleanOrphans(
+                    inspection.AppName,
+                    primaryGuid,
+                    manifestPath,
+                    gameDirectory,
+                    allCandidates,
+                    eoshEntries);
+                UpdateLauncherInstalledFile(inspection.AppName, gameDirectory, itemRoot);
+            }
             _logger.Info($"Synced Epic Games Launcher manifest for {edition.DisplayName} to '{gameDirectory}'.");
             return new OperationResult(true, $"Synced Epic Games Launcher manifest to '{gameDirectory}'.");
         }
@@ -578,7 +662,14 @@ public sealed class EpicManifestService
         var inspection = Inspect(edition, gameDirectory, epicAppIdOverride);
         if (inspection.State == EpicManifestState.NotFound)
         {
-            EnsureBootstrapItemManifestFromEgstore(edition, normalizedSource, epicAppIdOverride);
+            if (UseV2Backend())
+            {
+                EnsureBootstrapV2EntryFromEgstore(edition, normalizedSource, epicAppIdOverride);
+            }
+            else
+            {
+                EnsureBootstrapItemManifestFromEgstore(edition, normalizedSource, epicAppIdOverride);
+            }
         }
 
         return await RelocateAndAdoptCoreAsync(
@@ -605,8 +696,10 @@ public sealed class EpicManifestService
                 : edition.Edition == GameEdition.Enhanced
                     ? DefaultEnhancedEpicAppId
                     : "9d2d0eb64d5c44529cece33fe2a46482";
-        var catalogNamespace = DefaultRockstarCatalogNamespace;
-        var catalogItemId = string.Empty;
+        var catalogNamespace = !string.IsNullOrWhiteSpace(edition.DefaultEpicNamespace)
+            ? edition.DefaultEpicNamespace
+            : DefaultRockstarCatalogNamespace;
+        var catalogItemId = edition.DefaultEpicItemId ?? string.Empty;
 
         var mancpnFile = Directory.EnumerateFiles(egstoreDir, "*.mancpn", SearchOption.AllDirectories).FirstOrDefault();
         if (!string.IsNullOrWhiteSpace(mancpnFile))
@@ -1327,5 +1420,400 @@ public sealed class EpicManifestService
                 _logger.Error($"Rollback failed to restore '{snap.FilePath}'.", ex);
             }
         }
+    }
+
+    private sealed record V2InstallationEntry(
+        string InstallationId,
+        string Dir,
+        string Namespace,
+        string ItemId,
+        string ArtifactId,
+        bool Complete,
+        JsonObject RawNode);
+
+    private EpicManifestInspection InspectV2(
+        EditionSpec edition,
+        string? gameDirectory,
+        string? epicAppIdOverride)
+    {
+        var isEpicRunning = _processGuard.IsEpicGamesLauncherRunning();
+        var hasTargetEgstore = HasEgstoreDirectory(gameDirectory);
+        var candidates = FindV2Candidates(edition, epicAppIdOverride);
+        var primary = SelectPrimaryV2Entry(candidates, gameDirectory);
+
+        if (primary is null)
+        {
+            return new EpicManifestInspection(
+                EpicManifestState.NotFound,
+                ManifestFilePath: null,
+                AppName: null,
+                DisplayName: null,
+                CurrentInstallLocation: null,
+                HasSourceEgstore: false,
+                HasTargetEgstore: hasTargetEgstore,
+                IsLauncherInstalledAligned: false,
+                IsEpicRunning: isEpicRunning);
+        }
+
+        var orphanDuplicates = candidates
+            .Where(c => !string.Equals(c.InstallationId, primary.InstallationId, StringComparison.OrdinalIgnoreCase) && !c.Complete)
+            .ToList();
+        var hasOrphanDuplicates = orphanDuplicates.Count > 0;
+        var hasSourceEgstore = HasEgstoreDirectory(primary.Dir) ||
+                               candidates.Any(c => HasEgstoreDirectory(c.Dir));
+        var isAligned = !string.IsNullOrWhiteSpace(gameDirectory) &&
+                        ArePathsEqual(primary.Dir, gameDirectory);
+
+        EpicManifestState state;
+        if (!isAligned || hasOrphanDuplicates)
+        {
+            state = EpicManifestState.PointsElsewhere;
+        }
+        else if (!hasTargetEgstore)
+        {
+            state = EpicManifestState.AlignedMissingEgstore;
+        }
+        else
+        {
+            state = EpicManifestState.Aligned;
+        }
+
+        return new EpicManifestInspection(
+            state,
+            _epicV2InstallationsPath,
+            primary.ArtifactId,
+            edition.DisplayName,
+            primary.Dir,
+            hasSourceEgstore,
+            hasTargetEgstore,
+            isAligned,
+            isEpicRunning,
+            IsIncompleteInstall: !primary.Complete,
+            HasOrphanDuplicates: hasOrphanDuplicates);
+    }
+
+    private (JsonObject? Header, List<V2InstallationEntry> Entries) ReadV2InstallationsFile()
+    {
+        JsonObject? header = null;
+        var orderedIds = new List<string>();
+        var map = new Dictionary<string, V2InstallationEntry>(StringComparer.OrdinalIgnoreCase);
+
+        if (!File.Exists(_epicV2InstallationsPath))
+        {
+            return (header, []);
+        }
+
+        foreach (var rawLine in File.ReadLines(_epicV2InstallationsPath))
+        {
+            var line = rawLine.Trim();
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (JsonNode.Parse(line) is not JsonObject obj)
+                {
+                    continue;
+                }
+
+                var installationId = obj["installationId"]?.GetValueKind() == JsonValueKind.String
+                    ? obj["installationId"]?.GetValue<string>()?.Trim()
+                    : null;
+
+                if (string.IsNullOrWhiteSpace(installationId))
+                {
+                    if (header is null && obj.ContainsKey("version"))
+                    {
+                        header = obj;
+                    }
+                    continue;
+                }
+
+                var isRemoved = (obj["removed"]?.GetValueKind() == JsonValueKind.True) ||
+                                (obj["deleted"]?.GetValueKind() == JsonValueKind.True);
+                var dir = obj["dir"]?.GetValueKind() == JsonValueKind.String
+                    ? obj["dir"]?.GetValue<string>()?.Trim()
+                    : null;
+
+                if (isRemoved || string.IsNullOrWhiteSpace(dir))
+                {
+                    if (map.Remove(installationId))
+                    {
+                        orderedIds.RemoveAll(id => string.Equals(id, installationId, StringComparison.OrdinalIgnoreCase));
+                    }
+                    continue;
+                }
+
+                var ns = obj["namespace"]?.GetValueKind() == JsonValueKind.String
+                    ? obj["namespace"]?.GetValue<string>()?.Trim() ?? string.Empty
+                    : string.Empty;
+                var itemId = obj["itemId"]?.GetValueKind() == JsonValueKind.String
+                    ? obj["itemId"]?.GetValue<string>()?.Trim() ?? string.Empty
+                    : string.Empty;
+                var artifactId = obj["artifactId"]?.GetValueKind() == JsonValueKind.String
+                    ? obj["artifactId"]?.GetValue<string>()?.Trim() ?? string.Empty
+                    : string.Empty;
+                var complete = obj["complete"]?.GetValueKind() == JsonValueKind.True;
+
+                if (!map.ContainsKey(installationId))
+                {
+                    orderedIds.Add(installationId);
+                }
+
+                map[installationId] = new V2InstallationEntry(
+                    installationId,
+                    dir,
+                    ns,
+                    itemId,
+                    artifactId,
+                    complete,
+                    obj);
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"Failed to parse EGL v2 installation line in '{_epicV2InstallationsPath}': {ex.Message}");
+            }
+        }
+
+        var entries = orderedIds
+            .Where(map.ContainsKey)
+            .Select(id => map[id])
+            .ToList();
+
+        return (header, entries);
+    }
+
+    private List<V2InstallationEntry> FindV2Candidates(EditionSpec edition, string? epicAppIdOverride)
+    {
+        var (_, entries) = ReadV2InstallationsFile();
+        return entries
+            .Where(e => IsV2EntryForEdition(edition, e, epicAppIdOverride))
+            .ToList();
+    }
+
+    private static bool IsV2EntryForEdition(
+        EditionSpec edition,
+        V2InstallationEntry entry,
+        string? epicAppIdOverride)
+    {
+        if (!string.IsNullOrWhiteSpace(epicAppIdOverride) &&
+            string.Equals(entry.ArtifactId, epicAppIdOverride.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(edition.DefaultEpicAppId) &&
+            string.Equals(entry.ArtifactId, edition.DefaultEpicAppId, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (edition.Edition == GameEdition.Enhanced &&
+            string.Equals(entry.ArtifactId, DefaultEnhancedEpicAppId, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return !string.IsNullOrWhiteSpace(edition.DefaultEpicNamespace) &&
+               !string.IsNullOrWhiteSpace(edition.DefaultEpicItemId) &&
+               string.Equals(entry.Namespace, edition.DefaultEpicNamespace, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(entry.ItemId, edition.DefaultEpicItemId, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static V2InstallationEntry? SelectPrimaryV2Entry(
+        IReadOnlyList<V2InstallationEntry> candidates,
+        string? gameDirectory)
+    {
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        return candidates
+            .OrderBy(c => c.Complete ? 0 : 1)
+            .ThenBy(c => !string.IsNullOrWhiteSpace(gameDirectory) && ArePathsEqual(c.Dir, gameDirectory) ? 0 : 1)
+            .ThenBy(c => HasEgstoreDirectory(c.Dir) ? 0 : 1)
+            .ThenBy(c => c.InstallationId, StringComparer.OrdinalIgnoreCase)
+            .First();
+    }
+
+    private static string? ResolveV2SourceEgstoreParent(
+        string? preferredSourceFolder,
+        IReadOnlyList<V2InstallationEntry> candidates,
+        string gameDirectory)
+    {
+        var possibleDirs = new List<string?> { preferredSourceFolder };
+        possibleDirs.AddRange(candidates.Select(c => c.Dir));
+
+        foreach (var dir in possibleDirs)
+        {
+            if (!string.IsNullOrWhiteSpace(dir) &&
+                !ArePathsEqual(dir, gameDirectory) &&
+                HasEgstoreDirectory(dir))
+            {
+                return dir;
+            }
+        }
+
+        return preferredSourceFolder;
+    }
+
+    private void EnsureBootstrapV2EntryFromEgstore(
+        EditionSpec edition,
+        string sourceEpicFolder,
+        string? epicAppIdOverride)
+    {
+        var egstoreDir = Path.Combine(sourceEpicFolder, ".egstore");
+        var appName = !string.IsNullOrWhiteSpace(epicAppIdOverride)
+            ? epicAppIdOverride.Trim()
+            : !string.IsNullOrWhiteSpace(edition.DefaultEpicAppId)
+                ? edition.DefaultEpicAppId
+                : edition.Edition == GameEdition.Enhanced
+                    ? DefaultEnhancedEpicAppId
+                    : "9d2d0eb64d5c44529cece33fe2a46482";
+        var catalogNamespace = !string.IsNullOrWhiteSpace(edition.DefaultEpicNamespace)
+            ? edition.DefaultEpicNamespace
+            : DefaultRockstarCatalogNamespace;
+        var catalogItemId = edition.DefaultEpicItemId ?? string.Empty;
+
+        var mancpnFile = Directory.EnumerateFiles(egstoreDir, "*.mancpn", SearchOption.AllDirectories).FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(mancpnFile))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(mancpnFile));
+                var root = doc.RootElement;
+                if (root.TryGetProperty("AppName", out var appProp) && !string.IsNullOrWhiteSpace(appProp.GetString()))
+                {
+                    appName = appProp.GetString()!.Trim();
+                }
+                if (root.TryGetProperty("CatalogNamespace", out var nsProp) && !string.IsNullOrWhiteSpace(nsProp.GetString()))
+                {
+                    catalogNamespace = nsProp.GetString()!.Trim();
+                }
+                if (root.TryGetProperty("CatalogItemId", out var itemProp) && !string.IsNullOrWhiteSpace(itemProp.GetString()))
+                {
+                    catalogItemId = itemProp.GetString()!.Trim();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn($"Could not parse .mancpn '{mancpnFile}': {ex.Message}");
+            }
+        }
+
+        var manifestFile = Directory.EnumerateFiles(egstoreDir, "*.manifest", SearchOption.AllDirectories).FirstOrDefault();
+        var installationGuid = !string.IsNullOrWhiteSpace(manifestFile)
+            ? Path.GetFileNameWithoutExtension(manifestFile)
+            : Guid.NewGuid().ToString("N").ToUpperInvariant();
+
+        var (header, entries) = ReadV2InstallationsFile();
+        var nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+        var normalizedSource = Path.GetFullPath(sourceEpicFolder).TrimEnd('\\', '/');
+
+        var newNode = new JsonObject
+        {
+            ["installationId"] = installationGuid,
+            ["complete"] = false,
+            ["dir"] = normalizedSource,
+            ["platform"] = "Windows",
+            ["namespace"] = catalogNamespace,
+            ["itemId"] = catalogItemId,
+            ["artifactId"] = appName,
+            ["version"] = string.Empty,
+            ["tags"] = new JsonArray(string.Empty),
+            ["sidecar"] = new JsonObject { ["revision"] = 0 },
+            ["launchCommand"] = string.Empty,
+            ["launchExecutable"] = "PlayGTAV.exe",
+            ["writtenAt"] = nowIso
+        };
+
+        entries.Add(new V2InstallationEntry(
+            installationGuid,
+            normalizedSource,
+            catalogNamespace,
+            catalogItemId,
+            appName,
+            Complete: false,
+            newNode));
+
+        WriteV2InstallationsFile(header, entries);
+    }
+
+    private void UpdateV2InstallationsFile(
+        EditionSpec edition,
+        string gameDirectory,
+        string? epicAppIdOverride)
+    {
+        var (header, allEntries) = ReadV2InstallationsFile();
+        var candidates = allEntries
+            .Where(e => IsV2EntryForEdition(edition, e, epicAppIdOverride))
+            .ToList();
+        var primary = SelectPrimaryV2Entry(candidates, gameDirectory)
+            ?? throw new InvalidDataException($"No EGL v2 installation entry found for {edition.DisplayName} in '{_epicV2InstallationsPath}'.");
+
+        var normalizedGameDir = Path.GetFullPath(gameDirectory).TrimEnd('\\', '/');
+        var nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+
+        primary.RawNode["dir"] = normalizedGameDir;
+        primary.RawNode["writtenAt"] = nowIso;
+
+        var hasActiveEpicSdk = PlatformSwitchService.HasActiveEpicSdk(normalizedGameDir);
+        var hasCompleteManifest = File.Exists(Path.Combine(normalizedGameDir, ".egstore", $"{primary.InstallationId}.manifest"));
+        if (hasActiveEpicSdk && hasCompleteManifest)
+        {
+            primary.RawNode["complete"] = true;
+            primary.RawNode.Remove("pendingVersion");
+            primary.RawNode.Remove("pendingTags");
+        }
+
+        var updatedEntries = new List<V2InstallationEntry>(allEntries.Count);
+        foreach (var entry in allEntries)
+        {
+            var isOrphanDuplicate = !string.Equals(entry.InstallationId, primary.InstallationId, StringComparison.OrdinalIgnoreCase) &&
+                                    IsV2EntryForEdition(edition, entry, epicAppIdOverride) &&
+                                    !entry.Complete;
+            if (isOrphanDuplicate)
+            {
+                _logger.Info($"Removed orphaned duplicate incomplete EGL v2 entry '{entry.InstallationId}'.");
+                continue;
+            }
+
+            updatedEntries.Add(entry);
+        }
+
+        WriteV2InstallationsFile(header, updatedEntries);
+    }
+
+    private void WriteV2InstallationsFile(JsonObject? existingHeader, IReadOnlyList<V2InstallationEntry> entries)
+    {
+        var parentDir = Path.GetDirectoryName(_epicV2InstallationsPath);
+        if (!string.IsNullOrWhiteSpace(parentDir))
+        {
+            Directory.CreateDirectory(parentDir);
+        }
+
+        var nowIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+        var header = existingHeader?.DeepClone() as JsonObject ?? new JsonObject();
+        if (!header.ContainsKey("version"))
+        {
+            header["version"] = 1;
+        }
+        header["writtenAt"] = nowIso;
+        header["entries"] = entries.Count;
+
+        var compactOptions = new JsonSerializerOptions { WriteIndented = false };
+        var lines = new List<string>(entries.Count + 1)
+        {
+            header.ToJsonString(compactOptions)
+        };
+        foreach (var entry in entries)
+        {
+            lines.Add(entry.RawNode.ToJsonString(compactOptions));
+        }
+
+        File.WriteAllText(_epicV2InstallationsPath, string.Join("\n", lines) + "\n");
     }
 }
